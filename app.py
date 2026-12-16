@@ -11466,7 +11466,7 @@ def _cm_download(slug, entry, token, then_launch=True):
                            capture_output=True, text=True, timeout=600, env=_cm.git_env(token),
                            cwd=job_dir)
         if r.returncode != 0:
-            raise _cm.CustomModuleError('git clone failed: ' + _cm.redact((r.stderr or r.stdout or '').strip(),
+            raise _cm.CustomModuleError('The download failed (git): ' + _cm.redact((r.stderr or r.stdout or '').strip(),
                                                                          [token])[-400:])
         commit = subprocess.run([git, '-C', new, 'rev-parse', 'HEAD'], capture_output=True, text=True,
                                 timeout=20, env=_cm.git_env('')).stdout.strip()

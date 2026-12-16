@@ -21,7 +21,7 @@ checks the token can read the repo, clones it into its own state folder with the
 HTTP header (never in a URL, on a command line, in .git/config or in a log), and starts the
 root job (broker/custom-module-job.sh) that copies the checkout to /opt/<name>/src and runs
 the repo's install script. That is the same thing an operator does by hand for CrowdCAD for
-TAK today (`git clone` the private repo into /opt/crowdcad-tak/src, then `sudo bash
+TAK today (clone the private repo into /opt/crowdcad-tak/src, then `sudo bash
 install.sh`), done from the Marketplace instead of a shell.
 
 A repo may carry `infratak-module.json` at its top to say how it installs; without it the
