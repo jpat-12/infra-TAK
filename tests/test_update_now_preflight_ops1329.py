@@ -52,10 +52,13 @@ _FUNCS = [
     '_update_rollback_snapshot', '_console_rollback_snapshot', '_post_update_in_progress', '_detached_console_restart',
     '_tag_version_tuple', '_main_commit_shas', '_select_latest_release_tag',
     '_fetch_latest_tag_name',
+    # the upgrade status bar's phase clock, stamped by the job as it goes
+    '_update_phase_enter', '_update_durations_add', '_update_durations_load',
 ]
 _ASSIGNS = ['_UPDATE_PIP_TIMEOUT_S', '_UPDATE_RESTART_DELAY_S', '_UPDATE_RESTART_WAIT_S', '_UPDATE_REQ_CHECK_PY',
             '_UPDATE_TREE_CHECK_PY', '_UPDATE_TREE_CHECK_TIMEOUT_S', '_GIT_FETCH_TIMEOUTS_S', '_GIT_FETCH_PAUSE_S',
-            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB']
+            '_GIT_TRANSIENT_RE', '_ROLLBACK_SHA_RE', '_UPDATE_STATUS_PATH', '_UPDATE_BOOT_ID', '_UPDATE_JOB',
+            '_UPDATE_PHASES', '_UPDATE_PHASE_KEYS', '_UPDATE_DURATIONS_KEEP', '_UPDATE_DURATIONS_LOCK']
 
 
 def _lift(names=None, assigns=None):
@@ -205,6 +208,8 @@ class Box:
         n['_UPDATE_RESTART_DELAY_S'] = 0.1
         n['_UPDATE_RESTART_WAIT_S'] = 3
         n['_UPDATE_STATUS_PATH'] = str(self.root / 'update-now-status.json')
+        n['CONFIG_DIR'] = str(self.root / 'config')
+        n['_UPDATE_DURATIONS_PATH'] = str(self.root / 'config' / 'update-phase-durations.json')
         n.update(over)
         self._flask = flask_app
         return n
