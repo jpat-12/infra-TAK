@@ -38,6 +38,7 @@ docs/*
 !docs/PORTS.md
 !docs/CONSOLE-ACTIONS.md
 !docs/CUSTOM-MODULES.md
+!docs/INFRATAK-MODULE-AGENT-GUIDE.md
 !docs/SECURITY-PRACTICES.md
 !docs/infra-TAK-security-practices.pdf
 memory-bank/

@@ -291,6 +291,7 @@ def console(tmp_path, monkeypatch):
 
     app = flask.Flask('t')
     ns = {'app': app, 'login_required': lambda f: f, 'request': flask.request, 'jsonify': flask.jsonify,
+          'send_from_directory': flask.send_from_directory,
           'CONFIG_DIR': str(tmp_path / 'cfg'), 'BASE_DIR': str(REPO), '_cm': cm, 'os': os, 'json': json,
           'shutil': shutil, 'threading': threading, 'time': time, 'secrets': secrets,
           'datetime': datetime, 'subprocess': fake_sub, '_sudo_wrap': lambda a: a,
@@ -391,3 +392,18 @@ def test_every_write_route_is_password_gated():
         if route[1] == 'custom_modules_forget_token_api':
             continue          # only takes access away
         assert '_require_admin_password(data)' in body, route
+
+
+def test_agent_guide_downloads_and_matches_the_rules(console):
+    r = console['_client'].get('/marketplace/custom-module-guide.md')
+    assert r.status_code == 200 and 'attachment' in r.headers['Content-Disposition']
+    guide = r.get_data(as_text=True)
+    r.close()
+    assert guide.startswith('# infra-TAK custom module')
+    for name in cm._RESERVED_OPT:
+        assert f'`{name}`' in guide, name
+    for key in ('name', 'description', 'install', 'install_args', 'uninstall', 'checkout_dir'):
+        assert f'`{key}`' in guide, key
+    assert cm.slug_for('TAK-PluginSuite-CrowdCAD') in guide
+    html = (REPO / 'templates' / 'marketplace.html').read_text()
+    assert 'href="/marketplace/custom-module-guide.md"' in html

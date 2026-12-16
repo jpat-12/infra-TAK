@@ -12273,6 +12273,15 @@ def custom_modules_remove_api(slug):
     return jsonify({'success': True, 'message': f'Removing {slug}.'})
 
 
+@app.route('/marketplace/custom-module-guide.md')
+@login_required
+def custom_module_guide_download():
+    """The packaging guide a module author hands to their coding agent (docs/INFRATAK-MODULE-AGENT-GUIDE.md)."""
+    return send_from_directory(os.path.join(BASE_DIR, 'docs'), 'INFRATAK-MODULE-AGENT-GUIDE.md',
+                               as_attachment=True, mimetype='text/markdown',
+                               download_name='INFRATAK-MODULE-AGENT-GUIDE.md')
+
+
 @app.route('/api/marketplace/custom-modules/<slug>/forget-token', methods=['POST'])
 @login_required
 def custom_modules_forget_token_api(slug):
