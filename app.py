@@ -96,6 +96,7 @@ import modules as mod_registry
 from modules import atlas_access as _atlas_access
 from modules import cloudtak_source as _cts   # ops #1273: CloudTAK fork + branch
 from modules import hands_off as _ho   # ops #1273: per-module hands-off switch
+from modules import custom_modules as _cm   # Marketplace: custom modules from private GitHub repos
 from modules import etlrunner as _etl
 from modules import takportal_verified as _tpv
 from modules import takserver_tested as _tst
@@ -11339,6 +11340,365 @@ def marketplace_page():
     r = make_response(resp)
     r.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
     return r
+
+# ── Marketplace → "Add a custom module" (private GitHub repository + token) ──────────
+# modules/custom_modules.py holds the rules (URL, token, manifest checks, the unit shape);
+# broker/custom-module-job.sh is the root half. The token stays in this process: it goes to
+# GitHub in an HTTP header, to git through GIT_CONFIG_* env, and to disk only in
+# .config/custom_module_tokens.json (0600) when the operator ticks "Remember the token".
+# It is never returned by an API, never written to settings.json, a log or .git/config.
+_CM_LOCK = threading.Lock()
+_CM_DOWNLOAD = {}      # in-memory: the console-side download phase of the current job
+
+
+def _cm_paths():
+    state = os.path.join(CONFIG_DIR, _cm.STATE_DIR_NAME)
+    return (os.path.join(CONFIG_DIR, _cm.REGISTRY_NAME),
+            os.path.join(CONFIG_DIR, _cm.TOKENS_NAME), state,
+            os.path.join(state, 'current_job.json'))
+
+
+def _cm_load():
+    reg, tok, _s, _j = _cm_paths()
+    return _cm.load_json(reg, {}), _cm.load_json(tok, {})
+
+
+def _cm_save_registry(registry):
+    _cm.save_json_private(_cm_paths()[0], registry)
+
+
+def _cm_save_tokens(tokens):
+    _cm.save_json_private(_cm_paths()[1], tokens)
+
+
+def _cm_git():
+    """The real git, never a broker shim: this clone runs as the console user, by design."""
+    return shutil.which('git', path='/usr/bin:/bin:/usr/local/bin')
+
+
+def _cm_unit_active():
+    try:
+        r = subprocess.run(_sudo_wrap(['systemctl', 'is-active', _cm.UNIT_NAME + '.service']),
+                           capture_output=True, text=True, timeout=10)
+        return (r.stdout or '').strip() in ('active', 'activating', 'deactivating')
+    except Exception:
+        return False
+
+
+def _cm_job_script():
+    """The job script beside the broker that will check it (see the broker's fourth shape)."""
+    if os.path.isfile(_cm.ROOT_JOB_SCRIPT):
+        return _cm.ROOT_JOB_SCRIPT
+    return os.path.join(BASE_DIR, 'broker', _cm.JOB_SCRIPT_NAME)
+
+
+def _cm_selinux_enforcing():
+    try:
+        r = subprocess.run(['getenforce'], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0 and r.stdout.strip() != 'Disabled'
+    except Exception:
+        return False
+
+
+def _cm_busy():
+    """A reason a new job cannot start now, or ''."""
+    if _CM_DOWNLOAD.get('running'):
+        return 'A custom module download is already running.'
+    if _cm_unit_active():
+        return 'A custom module job is already running — wait for it to finish.'
+    return ''
+
+
+def _cm_launch(action, slug):
+    """Start the root job (the broker's fourth fixed systemd-run shape). Returns '' or an error."""
+    _r, _t, state, current = _cm_paths()
+    job_dir = os.path.join(state, slug)
+    if not _cm.job_dir_ok(job_dir, slug):
+        return ('The console state folder path has characters the job cannot take '
+                f'({job_dir}).')
+    try:
+        subprocess.run(_sudo_wrap(['systemctl', 'reset-failed', _cm.UNIT_NAME + '.service']),
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass
+    job_id = secrets.token_hex(6)
+    marker = f'==> [console] custom module job {job_id}'
+    try:
+        _write_priv(_cm.LOG_FILE, f'\n{marker}: {action} {slug} '
+                    f'({datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")})\n', mode='a')
+    except Exception as e:
+        return f'Could not write the job log: {str(e)[:200]}'
+    _cm.save_json_private(current, {'id': job_id, 'marker': marker, 'action': action, 'slug': slug,
+                                    'started': time.time(), 'finalized': False})
+    argv = _cm.unit_argv(_cm_job_script(), action, slug, job_dir, selinux=_cm_selinux_enforcing())
+    try:
+        r = subprocess.run(_sudo_wrap(argv), capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return f'Could not start the job: {str(e)[:200]}'
+    if r.returncode != 0:
+        _cm.save_json_private(current, {'id': job_id, 'marker': marker, 'action': action, 'slug': slug,
+                                        'started': time.time(), 'finalized': True,
+                                        'error': 'start failed'})
+        return 'Could not start the job: ' + ((r.stderr or r.stdout or '').strip()[:300] or f'exit {r.returncode}')
+    try:
+        audit('custom-module:' + action, slug)
+    except Exception:
+        pass
+    print(f"[custom-module] {action} {slug}: root job started (unit {_cm.UNIT_NAME}, job {job_id})", flush=True)
+    return ''
+
+
+def _cm_download(slug, entry, token, then_launch=True):
+    """Console side of install/update: clone with the token into <state>/<slug>/src, read and
+    check the manifest, write job.json, start the root job. Runs in a thread."""
+    _r, _t, state, _c = _cm_paths()
+    job_dir = os.path.join(state, slug)
+    new = os.path.join(job_dir, 'src.new')
+    step = _CM_DOWNLOAD
+    try:
+        os.makedirs(job_dir, mode=0o700, exist_ok=True)
+        shutil.rmtree(new, ignore_errors=True)
+        git = _cm_git()
+        if not git:
+            raise _cm.CustomModuleError('git is not installed on this box.')
+        step['phase'] = 'downloading ' + entry['owner'] + '/' + entry['repo']
+        r = subprocess.run(_cm.clone_argv(git, entry['repo_url'], new, entry.get('ref') or ''),
+                           capture_output=True, text=True, timeout=600, env=_cm.git_env(token),
+                           cwd=job_dir)
+        if r.returncode != 0:
+            raise _cm.CustomModuleError('git clone failed: ' + _cm.redact((r.stderr or r.stdout or '').strip(),
+                                                                         [token])[-400:])
+        commit = subprocess.run([git, '-C', new, 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                                timeout=20, env=_cm.git_env('')).stdout.strip()
+        mpath = os.path.join(new, _cm.MANIFEST_NAME)
+        raw = None
+        if os.path.isfile(mpath) and not os.path.islink(mpath):
+            try:
+                with open(mpath) as f:
+                    raw = json.load(f)
+            except Exception as e:
+                raise _cm.CustomModuleError(f'{_cm.MANIFEST_NAME} is not valid JSON: {str(e)[:200]}')
+        manifest = _cm.check_manifest(raw, slug, entry['repo'])
+        inst = os.path.join(new, manifest['install'])
+        if not os.path.isfile(inst):
+            raise _cm.CustomModuleError(f'The repository has no {manifest["install"]} to install with '
+                                        f'(add one, or name another in {_cm.MANIFEST_NAME}).')
+        old = os.path.join(job_dir, 'src')
+        shutil.rmtree(old, ignore_errors=True)
+        os.rename(new, old)
+        _cm.save_json_private(os.path.join(job_dir, 'job.json'), _cm.job_spec(entry, manifest))
+        with _CM_LOCK:
+            registry, _tok = _cm_load()
+            e = dict(registry.get(slug) or entry)
+            e.update({k: entry[k] for k in ('slug', 'repo_url', 'owner', 'repo', 'ref')})
+            e.update({'name': manifest['name'], 'description': manifest['description'],
+                      'checkout_dir': manifest['checkout_dir'], 'downloaded_commit': commit[:40],
+                      'last_result': 'running', 'updated': int(time.time())})
+            registry[slug] = e
+            _cm_save_registry(registry)
+        if then_launch:
+            step['phase'] = 'starting the install'
+            err = _cm_launch('install', slug)
+            if err:
+                raise _cm.CustomModuleError(err)
+        step.update({'running': False, 'phase': 'started', 'error': ''})
+    except Exception as e:
+        shutil.rmtree(new, ignore_errors=True)
+        msg = str(e) if isinstance(e, _cm.CustomModuleError) else f'{type(e).__name__}: {e}'
+        msg = _cm.redact(msg, [token])[:500]
+        print(f"[custom-module] download of {slug} failed: {msg}", flush=True)
+        with _CM_LOCK:
+            registry, _tok = _cm_load()
+            if slug in registry:
+                registry[slug]['last_result'] = 'download failed'
+                _cm_save_registry(registry)
+        step.update({'running': False, 'phase': 'failed', 'error': msg})
+
+
+def _cm_start_download(slug, entry, token):
+    _CM_DOWNLOAD.clear()
+    _CM_DOWNLOAD.update({'running': True, 'slug': slug, 'phase': 'checking', 'error': '',
+                         'started': time.time()})
+    threading.Thread(target=_cm_download, args=(slug, entry, token), daemon=True,
+                     name=f'custom-module-{slug}').start()
+
+
+def _cm_job_status():
+    """The current/last root job: {slug, action, running, finished, ok, log}. Finalizes the
+    registry once when a job has ended (install → installed; remove → forgotten)."""
+    _r, _t, state, current = _cm_paths()
+    job = _cm.load_json(current, {})
+    if not job:
+        return None
+    try:
+        text = _read_priv(_cm.LOG_FILE)
+    except Exception:
+        text = ''
+    part = _cm.log_since_marker(text, job.get('marker') or '\0')
+    finished, ok = _cm.job_result(part)
+    running = _cm_unit_active()
+    if job.get('error') and not part:
+        finished, ok = True, False
+    if not running and not finished and time.time() - (job.get('started') or 0) > 30:
+        finished, ok = True, False     # the unit is gone and never wrote EXIT
+    if finished and not job.get('finalized'):
+        with _CM_LOCK:
+            registry, tokens = _cm_load()
+            slug = job.get('slug')
+            e = registry.get(slug)
+            if job.get('action') == 'remove' and ok:
+                registry.pop(slug, None)
+                if tokens.pop(slug, None) is not None:
+                    _cm_save_tokens(tokens)
+                if _cm.SLUG_RE.match(slug or ''):
+                    shutil.rmtree(os.path.join(state, slug), ignore_errors=True)
+            elif e is not None:
+                e['last_result'] = 'ok' if ok else f"{job.get('action')} failed"
+                if job.get('action') == 'install' and ok:
+                    e['installed'] = True
+                    e['commit'] = e.get('downloaded_commit') or e.get('commit') or ''
+                    e['installed_at'] = int(time.time())
+            _cm_save_registry(registry)
+            job['finalized'] = True
+            _cm.save_json_private(current, job)
+    tokens = list(_cm_load()[1].values())
+    return {'slug': job.get('slug'), 'action': job.get('action'), 'running': running and not finished,
+            'finished': finished, 'ok': ok, 'log': _cm.redact(part, tokens)}
+
+
+def _cm_public_entry(e, tokens):
+    return {k: e.get(k) for k in ('slug', 'name', 'description', 'repo_url', 'ref', 'checkout_dir',
+                                  'commit', 'installed', 'last_result', 'updated', 'installed_at')} | {
+        'token_saved': bool(tokens.get(e.get('slug')))}
+
+
+@app.route('/api/marketplace/custom-modules', methods=['GET'])
+@login_required
+def custom_modules_list_api():
+    job = _cm_job_status()          # first: a job that has just ended updates the registry
+    registry, tokens = _cm_load()
+    return jsonify({'success': True,
+                    'modules': [_cm_public_entry(e, tokens) for _k, e in sorted(registry.items())],
+                    'download': {k: _CM_DOWNLOAD.get(k) for k in ('running', 'slug', 'phase', 'error')},
+                    'job': job})
+
+
+@app.route('/api/marketplace/custom-modules', methods=['POST'])
+@login_required
+def custom_modules_add_api():
+    """Add (or re-install) a custom module from a private GitHub repository."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    try:
+        owner, repo, url = _cm.parse_repo_url(data.get('repo_url'))
+        ref = _cm.check_ref(data.get('ref'))
+        token = _cm.check_token(data.get('token'))
+        slug = _cm.slug_for(repo)
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    with _CM_LOCK:
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        registry, tokens = _cm_load()
+        have = registry.get(slug)
+        if have and have.get('repo_url') != url:
+            return jsonify({'success': False, 'error': f'A custom module named "{slug}" from '
+                            f'{have.get("repo_url")} is already added. Remove it first.'}), 409
+    try:
+        info = _cm.github_repo_info(owner, repo, token)
+    except _cm.CustomModuleError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    with _CM_LOCK:
+        registry, tokens = _cm_load()
+        if data.get('remember_token', True):
+            tokens[slug] = token
+        else:
+            tokens.pop(slug, None)
+        _cm_save_tokens(tokens)
+        entry = dict(registry.get(slug) or {})
+        entry.update({'slug': slug, 'repo_url': url, 'owner': owner, 'repo': repo, 'ref': ref,
+                      'name': entry.get('name') or repo, 'private': info['private'],
+                      'last_result': 'downloading', 'updated': int(time.time())})
+        registry[slug] = entry
+        _cm_save_registry(registry)
+        _cm_start_download(slug, entry, token)
+    return jsonify({'success': True, 'slug': slug,
+                    'message': f'Downloading {info["full_name"]} — the install starts when it is done.'})
+
+
+@app.route('/api/marketplace/custom-modules/<slug>/update', methods=['POST'])
+@login_required
+def custom_modules_update_api(slug):
+    """Download the latest commit of the module's branch again and re-run its install script."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    with _CM_LOCK:
+        registry, tokens = _cm_load()
+        entry = registry.get(slug)
+        if not entry:
+            return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        try:
+            token = _cm.check_token(data.get('token') or tokens.get(slug))
+        except _cm.CustomModuleError:
+            return jsonify({'success': False, 'error': 'No token is saved for this module — enter one.'}), 400
+        if data.get('token') and data.get('remember_token', True):
+            tokens[slug] = token
+            _cm_save_tokens(tokens)
+        entry['last_result'] = 'downloading'
+        _cm_save_registry(registry)
+        _cm_start_download(slug, entry, token)
+    return jsonify({'success': True, 'message': f'Downloading the latest {entry["owner"]}/{entry["repo"]}.'})
+
+
+@app.route('/api/marketplace/custom-modules/<slug>/remove', methods=['POST'])
+@login_required
+def custom_modules_remove_api(slug):
+    """Run the module's uninstall script (if it names one) and delete its checkout."""
+    data = request.get_json(silent=True) or {}
+    _denied = _require_admin_password(data)
+    if _denied:
+        return _denied
+    with _CM_LOCK:
+        registry, tokens = _cm_load()
+        entry = registry.get(slug)
+        if not entry or not _cm.SLUG_RE.match(slug):
+            return jsonify({'success': False, 'error': 'No such custom module.'}), 404
+        busy = _cm_busy()
+        if busy:
+            return jsonify({'success': False, 'error': busy}), 409
+        job_json = os.path.join(_cm_paths()[2], slug, 'job.json')
+        if not os.path.isfile(job_json):
+            # never downloaded: nothing on the box to remove, only this console's record
+            registry.pop(slug, None)
+            tokens.pop(slug, None)
+            _cm_save_registry(registry)
+            _cm_save_tokens(tokens)
+            shutil.rmtree(os.path.join(_cm_paths()[2], slug), ignore_errors=True)
+            return jsonify({'success': True, 'message': f'Forgot {slug}.'})
+        err = _cm_launch('remove', slug)
+    if err:
+        return jsonify({'success': False, 'error': err}), 500
+    return jsonify({'success': True, 'message': f'Removing {slug}.'})
+
+
+@app.route('/api/marketplace/custom-modules/<slug>/forget-token', methods=['POST'])
+@login_required
+def custom_modules_forget_token_api(slug):
+    """Delete the saved token (updates will then ask for one)."""
+    with _CM_LOCK:
+        _registry, tokens = _cm_load()
+        if tokens.pop(slug, None) is not None:
+            _cm_save_tokens(tokens)
+    return jsonify({'success': True})
+
 
 @app.route('/customization')
 @login_required
