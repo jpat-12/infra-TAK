@@ -4098,11 +4098,58 @@ _OSUP_ALLOWED_SETENV = _SYSTEMD_RUN_ALLOWED_SETENV | {
     'RELEASE_UPGRADER_NO_SCREEN=1',
 }
 
+# FOURTH fixed systemd-run shape — Marketplace → "Add a custom module" (app.py
+# _custom_module_launch, modules/custom_modules.py). The operator asked infra-TAK to install
+# code from their own private GitHub repository, and that code's installer needs root, so
+# this job is root running operator-chosen code BY DESIGN — the same inherent power as the
+# kernel-patch and OS-upgrade jobs (root runs a console-written script), and the route that
+# starts it re-asks the admin password. What is pinned: this unit name; the job script, which
+# must be the custom-module-job.sh that sits beside THIS broker file (on the root-owned
+# layout that is the copy root fetched and verified from GitHub, not one the console can
+# edit); exactly three positionals after it (install|remove, a module slug, and the job dir
+# <console state>/custom-modules/<slug>); the two append-log properties plus the unconfined
+# SELinux context; and three --setenv strings by full KEY=VALUE.
+_CUSTOM_UNIT_NAME = 'infratak-custom-module'
+_CUSTOM_SCRIPT_NAME = 'custom-module-job.sh'
+_CUSTOM_LOG = '/var/log/infratak-custom-module.log'
+_CUSTOM_ALLOWED_PROPERTIES = {
+    'StandardOutput=append:' + _CUSTOM_LOG,
+    'StandardError=append:' + _CUSTOM_LOG,
+    'SELinuxContext=system_u:system_r:unconfined_service_t:s0',
+}
+_CUSTOM_ALLOWED_SETENV = {
+    'PATH=/usr/sbin:/usr/bin:/sbin:/bin',
+    'GIT_TERMINAL_PROMPT=0',
+    'HOME=/root',
+}
+_CUSTOM_SLUG_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
+
+
+def _custom_job_script():
+    """The only job script the custom-module unit may run: the one beside this broker."""
+    return os.path.join(os.path.dirname(os.path.realpath(SELF_PATH)), _CUSTOM_SCRIPT_NAME)
+
+
+def _check_custom_module_positionals(positionals):
+    if len(positionals) != 5 or positionals[0] != '/bin/bash':
+        raise Denied('systemd-run: only `/bin/bash <broker dir>/%s install|remove <slug> '
+                     '<job dir>` allowed' % _CUSTOM_SCRIPT_NAME)
+    script, action, slug, job_dir = positionals[1:]
+    if os.path.realpath(script) != _custom_job_script() or '..' in script.split('/'):
+        raise Denied(f'systemd-run: the custom-module job must run {_custom_job_script()}')
+    if action not in ('install', 'remove'):
+        raise Denied(f'systemd-run: custom-module action not allowed: {action}')
+    if not _CUSTOM_SLUG_RE.fullmatch(slug):
+        raise Denied('systemd-run: bad custom-module name')
+    if (not re.fullmatch(r'/[A-Za-z0-9._/-]+/custom-modules/' + re.escape(slug), job_dir)
+            or '..' in job_dir.split('/') or '//' in job_dir):
+        raise Denied('systemd-run: custom-module job dir must be <state>/custom-modules/<slug>')
+
 
 def _check_systemd_run(argv):
-    """Allow ONLY the three fixed transient-unit invocations: the kernel-patch job,
-    the non-root migration job and the OS-upgrade job (v10.3.0 W4). Everything
-    else is denied. --setenv values are pinned by FULL `KEY=VALUE` per unit — an
+    """Allow ONLY the four fixed transient-unit invocations: the kernel-patch job,
+    the non-root migration job, the OS-upgrade job (v10.3.0 W4) and the
+    Marketplace custom-module job. Everything else is denied. --setenv values are pinned by FULL `KEY=VALUE` per unit — an
     env var is enough to turn the fixed `/bin/bash <script>` into arbitrary root
     exec (BASH_ENV, LD_PRELOAD, PATH), so the key alone is never enough."""
     saw_unit = None
@@ -4119,9 +4166,9 @@ def _check_systemd_run(argv):
             continue
         if a.startswith('--unit='):
             unit = a.split('=', 1)[1]
-            if unit not in (_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME):
+            if unit not in (_KPATCH_UNIT_NAME, _MIGRATE_UNIT_NAME, _OSUP_UNIT_NAME, _CUSTOM_UNIT_NAME):
                 raise Denied(f'systemd-run: only units {_KPATCH_UNIT_NAME}/'
-                             f'{_MIGRATE_UNIT_NAME}/{_OSUP_UNIT_NAME} allowed')
+                             f'{_MIGRATE_UNIT_NAME}/{_OSUP_UNIT_NAME}/{_CUSTOM_UNIT_NAME} allowed')
             saw_unit = unit
             continue
         if a.startswith('--description='):
@@ -4137,7 +4184,9 @@ def _check_systemd_run(argv):
         positionals.append(a)
     if saw_unit is None:
         raise Denied('systemd-run: missing required --unit=')
-    allowed_setenv = _OSUP_ALLOWED_SETENV if saw_unit == _OSUP_UNIT_NAME else _SYSTEMD_RUN_ALLOWED_SETENV
+    allowed_setenv = (_OSUP_ALLOWED_SETENV if saw_unit == _OSUP_UNIT_NAME
+                      else _CUSTOM_ALLOWED_SETENV if saw_unit == _CUSTOM_UNIT_NAME
+                      else _SYSTEMD_RUN_ALLOWED_SETENV)
     for s in setenvs:
         if s not in allowed_setenv:
             raise Denied(f'systemd-run: setenv not allowed: --setenv={s}')
@@ -4147,6 +4196,12 @@ def _check_systemd_run(argv):
                 raise Denied(f'systemd-run: property not allowed: --property={p}')
         if positionals != ['/bin/bash', _KPATCH_SCRIPT]:
             raise Denied(f'systemd-run: only `/bin/bash {_KPATCH_SCRIPT}` allowed')
+        return
+    if saw_unit == _CUSTOM_UNIT_NAME:
+        for p in props:
+            if p not in _CUSTOM_ALLOWED_PROPERTIES:
+                raise Denied(f'systemd-run: property not allowed: --property={p}')
+        _check_custom_module_positionals(positionals)
         return
     if saw_unit == _OSUP_UNIT_NAME:
         for p in props:
