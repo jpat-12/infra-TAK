@@ -79,6 +79,7 @@ More ways back in (backdoor port, SSH tunnel, relayed boxes): **[docs/RECOVERY.m
 | Page | What is in it |
 |------|---------------|
 | [Install and set up](docs/INSTALL.md) | Quick Start details, requirements, disk I/O check, deployment order, remote hosts and firewalls, access modes and DNS names |
+| [Running a production server](docs/OPERATIONS.md) | Weekly checks, updates, backup and restore, certificates, monitoring, staging, who to call |
 | [Recovery](docs/RECOVERY.md) | Universal recovery over SSH, the console backdoor, hardened servers, relayed boxes, password reset |
 | [Ports](docs/PORTS.md) | Every port, by exposure tier |
 | [Console actions](docs/CONSOLE-ACTIONS.md) | What each button does and when to use it, CloudTAK build hooks, your own Caddy lines |
